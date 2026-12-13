@@ -18,6 +18,9 @@ Usage:
     python voxuae.py -v                             # INFO logs
     python voxuae.py -vv                            # DEBUG (URLs + parse steps)
     python voxuae.py --dry-run                      # discover + sessions only
+
+    Slow link / GitHub Actions:
+    python voxuae.py -v --timeout 120 --retries 5
 """
 
 from __future__ import annotations
@@ -98,8 +101,14 @@ CATEGORIES_BOX = '[class*="Seatmap_categories-box"]'
 SEAT_GRID = ".custom-scrollbar.grid"
 SOLD_FILL = "#4d4d5c"
 
+# Mutated by main() from CLI args.
+HTTP_TIMEOUT: float = 60.0
+HTTP_RETRIES: int = 3
+
+_SESSION: requests.Session | None = None
+
 # ---------------------------------------------------------------------------
-# Logging + HTTP
+# Logging + HTTP (with retries, longer timeout, shared session)
 # ---------------------------------------------------------------------------
 
 
@@ -117,18 +126,62 @@ def setup_logging(verbosity: int) -> None:
     )
 
 
-def _get(url: str, session: requests.Session | None = None) -> requests.Response:
-    client = session or requests
-    LOGGER.debug("GET %s", url)
-    started = time.monotonic()
-    resp = client.get(url, headers=DEFAULT_HEADERS, timeout=30)
-    elapsed = time.monotonic() - started
-    LOGGER.info(
-        "GET %s -> %s (%.2fs, %d bytes)",
-        url, resp.status_code, elapsed, len(resp.content),
-    )
-    resp.raise_for_status()
-    return resp
+def _get_session() -> requests.Session:
+    global _SESSION
+    if _SESSION is None:
+        _SESSION = requests.Session()
+        _SESSION.headers.update(DEFAULT_HEADERS)
+    return _SESSION
+
+
+def _get(
+    url: str,
+    timeout: float | None = None,
+    retries: int | None = None,
+) -> requests.Response:
+    """GET with exponential-backoff retry on transient failures only."""
+    client = _get_session()
+    timeout = timeout if timeout is not None else HTTP_TIMEOUT
+    retries = retries if retries is not None else HTTP_RETRIES
+    last_exc: Exception | None = None
+
+    for attempt in range(1, retries + 1):
+        started = time.monotonic()
+        LOGGER.debug(
+            "GET %s (attempt %d/%d, timeout=%ss)",
+            url, attempt, retries, timeout,
+        )
+        try:
+            resp = client.get(url, timeout=timeout)
+            elapsed = time.monotonic() - started
+            LOGGER.info(
+                "GET %s -> %s (%.2fs, %d bytes)",
+                url, resp.status_code, elapsed, len(resp.content),
+            )
+            resp.raise_for_status()
+            return resp
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_exc = exc
+            elapsed = time.monotonic() - started
+            if attempt < retries:
+                backoff = min(2 ** (attempt - 1), 10)
+                LOGGER.warning(
+                    "GET timed out after %.1fs (attempt %d/%d) — "
+                    "retrying in %ds: %s",
+                    elapsed, attempt, retries, backoff, exc,
+                )
+                time.sleep(backoff)
+            else:
+                LOGGER.warning(
+                    "GET failed after %.1fs (attempt %d/%d): %s",
+                    elapsed, attempt, retries, exc,
+                )
+        except requests.HTTPError:
+            # 4xx / 5xx: retrying won't help.
+            raise
+
+    assert last_exc is not None
+    raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -136,21 +189,22 @@ def _get(url: str, session: requests.Session | None = None) -> requests.Response
 # ---------------------------------------------------------------------------
 
 
-def build_showtimes_url(show_date: date) -> str:
-    params = [("c", c) for c in UAE_CINEMAS] + [("d", show_date.strftime("%Y%m%d"))]
+def build_showtimes_url(
+    show_date: date, cinemas: tuple[str, ...] | list[str] | None = None
+) -> str:
+    cinemas = cinemas if cinemas is not None else UAE_CINEMAS
+    params = [("c", c) for c in cinemas] + [("d", show_date.strftime("%Y%m%d"))]
     return f"{SHOWTIMES_URL}?{urlencode(params)}"
 
 
-def discover_movies(show_date: date, title_filter: str | None = None) -> list[dict[str, str]]:
-    url = build_showtimes_url(show_date)
-    LOGGER.info("Showtimes page %s", show_date.isoformat())
-    resp = _get(url)
-    soup = BeautifulSoup(resp.text, "html.parser")
-
+def _parse_showtimes(
+    html: str, title_filter: str | None
+) -> list[dict[str, str]]:
+    soup = BeautifulSoup(html, "html.parser")
     articles = soup.select("article.movie-compare")
     LOGGER.info("Found %d movie listing articles", len(articles))
     if not articles:
-        raise ValueError("VOX showtimes page did not contain movie listings.")
+        raise ValueError("No movie listings on showtimes page.")
 
     movies: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -191,7 +245,6 @@ def discover_movies(show_date: date, title_filter: str | None = None) -> list[di
         lm = LANGUAGE_PATTERN.search(text)
         language = lm.group(1).title() if lm else None
         if not language:
-            LOGGER.debug("Skip %s — no Indian language detected", title)
             continue
 
         if norm_filter:
@@ -202,7 +255,60 @@ def discover_movies(show_date: date, title_filter: str | None = None) -> list[di
         seen.add(movie_id)
         movies.append({"movie_id": movie_id, "title": title, "language": language})
 
-    LOGGER.info("Discovered %d Indian-language movies", len(movies))
+    return movies
+
+
+def discover_movies(
+    show_date: date, title_filter: str | None = None
+) -> list[dict[str, str]]:
+    # ---- Phase 1: all cinemas in one call ----
+    url = build_showtimes_url(show_date)
+    LOGGER.info(
+        "Discovery phase 1: full showtimes URL (%d cinemas, %s)",
+        len(UAE_CINEMAS), show_date.isoformat(),
+    )
+    try:
+        resp = _get(url)
+        movies = _parse_showtimes(resp.text, title_filter)
+        if not movies:
+            raise ValueError("no Indian-language movies matched")
+        LOGGER.info("Discovered %d movies", len(movies))
+        for mv in movies:
+            LOGGER.info("  - %s [%s] %s", mv["title"], mv["language"], mv["movie_id"])
+        return movies
+    except (requests.RequestException, ValueError) as exc:
+        LOGGER.warning(
+            "Phase 1 failed after %d retries: %s", HTTP_RETRIES, exc
+        )
+        LOGGER.warning("Falling back to per-chunk discovery…")
+
+    # ---- Phase 2: chunked ----
+    chunk_size = 8
+    collected: dict[str, dict[str, str]] = {}
+    total_chunks = -(-len(UAE_CINEMAS) // chunk_size)
+    for i in range(0, len(UAE_CINEMAS), chunk_size):
+        cinemas = UAE_CINEMAS[i : i + chunk_size]
+        label = f"chunk {i // chunk_size + 1}/{total_chunks}"
+        try:
+            url = build_showtimes_url(show_date, cinemas)
+            LOGGER.info(
+                "Discovery %s: %d cinemas", label, len(cinemas)
+            )
+            resp = _get(url)
+            for mv in _parse_showtimes(resp.text, title_filter):
+                collected.setdefault(mv["movie_id"], mv)
+        except (requests.RequestException, ValueError) as exc:
+            LOGGER.warning("  %s failed: %s", label, exc)
+        time.sleep(0.5)
+
+    if not collected:
+        raise ValueError(
+            "Discovery failed after full URL and chunked fallbacks. "
+            "Try --movie-id HO… or increase --timeout."
+        )
+
+    movies = list(collected.values())
+    LOGGER.info("Discovered %d movies (chunked)", len(movies))
     for mv in movies:
         LOGGER.info("  - %s [%s] %s", mv["title"], mv["language"], mv["movie_id"])
     return movies
@@ -442,6 +548,14 @@ def parse_args() -> argparse.Namespace:
         help="Seconds between batches (default 0.8)",
     )
     p.add_argument(
+        "--timeout", type=float, default=60.0,
+        help="Per-request timeout seconds (default 60; bump to 120 on slow links)",
+    )
+    p.add_argument(
+        "--retries", type=int, default=3,
+        help="Retries on timeout/connection error per request (default 3)",
+    )
+    p.add_argument(
         "--dry-run", action="store_true",
         help="Discover movies + sessions and print them, skip seat maps.",
     )
@@ -458,15 +572,26 @@ def _extract_movie_id(raw: str) -> str:
 
 
 def main() -> int:
+    global HTTP_TIMEOUT, HTTP_RETRIES
     args = parse_args()
     setup_logging(args.verbose)
+    HTTP_TIMEOUT = args.timeout
+    HTTP_RETRIES = args.retries
 
     show_date = args.date or datetime.now(ZoneInfo("Asia/Dubai")).date()
     LOGGER.info(
-        "VOX UAE v2 | date=%s | movie_id=%s | filter=%s | db=%s",
+        "VOX UAE v2 | date=%s | movie_id=%s | filter=%s | db=%s | "
+        "timeout=%ss retries=%d",
         show_date.isoformat(), args.movie_id or "(discover)",
-        args.movie or "(any)", args.db,
+        args.movie or "(any)", args.db, HTTP_TIMEOUT, HTTP_RETRIES,
     )
+
+    # Warm-up: seeds any WAF/session cookies and confirms connectivity fast.
+    try:
+        _get(BASE_URL, timeout=min(20.0, HTTP_TIMEOUT), retries=1)
+        LOGGER.info("Warm-up OK")
+    except requests.RequestException as exc:
+        LOGGER.warning("Warm-up failed (continuing anyway): %s", exc)
 
     # ---- 1. Determine movies ----
     try:
