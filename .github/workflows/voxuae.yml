@@ -1,23 +1,31 @@
 name: VOX UAE seat tracker
 
 on:
-  # Every 2 hours between 08:00 and 24:00 UAE (UTC+4) => UTC 04:00-20:00
   schedule:
+    # Every 2 hours, 08:00–24:00 UAE (UTC+4) => 04:00–20:00 UTC
     - cron: "0 4,6,8,10,12,14,16,18,20 * * *"
   workflow_dispatch:
     inputs:
       date:
-        description: "Show date (YYYY-MM-DD). Empty = today in UAE."
+        description: "Show date YYYY-MM-DD (empty = today in UAE)"
+        required: false
+        default: ""
+      movie_id:
+        description: "VOX movie ID or URL containing one (empty = auto-discover)"
         required: false
         default: ""
       movie:
-        description: "Optional movie title filter (substring match)."
+        description: "Title substring filter (ignored if movie_id set)"
         required: false
         default: ""
       verbose:
-        description: "Verbosity: -v (info) or -vv (debug)."
+        description: "Log verbosity: -v (info) or -vv (debug)"
         required: false
         default: "-v"
+      dry_run:
+        description: "Discover + sessions only (true/false)"
+        required: false
+        default: "false"
 
 permissions:
   contents: write
@@ -32,13 +40,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: true
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
@@ -50,14 +56,18 @@ jobs:
 
       - name: Run tracker
         env:
-          INPUT_DATE: ${{ github.event.inputs.date }}
-          INPUT_MOVIE: ${{ github.event.inputs.movie }}
-          INPUT_VERBOSE: ${{ github.event.inputs.verbose || '-v' }}
+          INPUT_DATE:     ${{ github.event.inputs.date }}
+          INPUT_MOVIE_ID: ${{ github.event.inputs.movie_id }}
+          INPUT_MOVIE:    ${{ github.event.inputs.movie }}
+          INPUT_VERBOSE:  ${{ github.event.inputs.verbose || '-v' }}
+          INPUT_DRY:      ${{ github.event.inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
           args=("$INPUT_VERBOSE")
-          if [[ -n "${INPUT_DATE:-}" ]]; then args+=("--date" "$INPUT_DATE"); fi
-          if [[ -n "${INPUT_MOVIE:-}" ]]; then args+=("--movie" "$INPUT_MOVIE"); fi
+          [[ -n "$INPUT_DATE"     ]] && args+=("--date"     "$INPUT_DATE")
+          [[ -n "$INPUT_MOVIE_ID" ]] && args+=("--movie-id" "$INPUT_MOVIE_ID")
+          [[ -n "$INPUT_MOVIE"    ]] && args+=("--movie"    "$INPUT_MOVIE")
+          [[ "$INPUT_DRY" == "true" ]] && args+=("--dry-run")
           echo "Running: python voxuae.py ${args[*]}"
           python voxuae.py "${args[@]}"
 
