@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Track public VOX UAE showtimes and estimate seat sales from seat maps.
+"""
+VOX UAE showtime + seat-map tracker (v2).
 
-Unavailable seats are a proxy for tickets sold, not confirmed sales. Gross is
-estimated from the first published ticket price found for each show.
+Discovers Indian-language movies on the public VOX UAE showtimes page, pulls
+their session lists from the VOX sessions API, then for each session opens the
+public seat page and counts sold/available seats.
 
-Logging:
-    (default)  WARNING only — progress lines still printed to stdout
-    -v         INFO  — per-request timing, per-movie counts, per-seat-map detail
-    -vv        DEBUG — full URLs and intermediate parse results
+Sold seats are a proxy for tickets already purchased — not confirmed sales.
+Gross is estimated from the Regular seat price shown on the seat page, with a
+configurable fallback (default AED 50).
+
+Usage:
+    python voxuae.py                                # today, all Indian-language
+    python voxuae.py --movie-id HO00015542          # single movie, today
+    python voxuae.py --movie-id HO00015542 --date 2026-07-23
+    python voxuae.py --date 2026-07-23 --movie "Kanguva"
+    python voxuae.py -v                             # INFO logs
+    python voxuae.py -vv                            # DEBUG (URLs + parse steps)
+    python voxuae.py --dry-run                      # discover + sessions only
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import sqlite3
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -27,13 +38,28 @@ from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
-from bs4.element import Tag
-
 
 LOGGER = logging.getLogger("voxuae")
 
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
 BASE_URL = "https://uae.voxcinemas.com"
-SESSIONS_URL = f"{BASE_URL}/showtimes"
+SHOWTIMES_URL = f"{BASE_URL}/showtimes"
+SESSIONS_API = "https://uae-apife.voxcinemas.com/v1/vox2-0/groups/api/Sessions/UAE"
+DEFAULT_PRICE = Decimal("50")
+
+DEFAULT_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+}
+
 UAE_CINEMAS = (
     "abu-dhabi-mall-abu-dhabi",
     "al-hamra-mall-ras-al-khaimah",
@@ -60,27 +86,20 @@ UAE_CINEMAS = (
     "yas-mall-abu-dhabi",
 )
 INDIAN_LANGUAGES = (
-    "assamese",
-    "bengali",
-    "gujarati",
-    "hindi",
-    "kannada",
-    "malayalam",
-    "marathi",
-    "punjabi",
-    "sanskrit",
-    "tamil",
-    "telugu",
-    "urdu",
+    "assamese", "bengali", "gujarati", "hindi", "kannada", "malayalam",
+    "marathi", "punjabi", "sanskrit", "tamil", "telugu", "urdu",
 )
-LANGUAGE_PATTERN = re.compile(
-    r"\b(" + "|".join(INDIAN_LANGUAGES) + r")\b", re.IGNORECASE
-)
-PRICE_PATTERN = re.compile(r"(\d+(?:\.\d{1,2})?)")
+LANGUAGE_PATTERN = re.compile(r"\b(" + "|".join(INDIAN_LANGUAGES) + r")\b", re.IGNORECASE)
+MOVIE_ID_PATTERN = re.compile(r"(HO\d{5,})", re.IGNORECASE)
+PRICE_NUM_PATTERN = re.compile(r"\d+(?:\.\d{1,2})?")
 
+# VOX ships hashed Tailwind class names; anchor on stable prefixes.
+CATEGORIES_BOX = '[class*="Seatmap_categories-box"]'
+SEAT_GRID = ".custom-scrollbar.grid"
+SOLD_FILL = "#4d4d5c"
 
 # ---------------------------------------------------------------------------
-# Logging + HTTP helpers
+# Logging + HTTP
 # ---------------------------------------------------------------------------
 
 
@@ -98,129 +117,94 @@ def setup_logging(verbosity: int) -> None:
     )
 
 
-def _get(session: requests.Session, url: str) -> requests.Response:
-    """GET with detailed logging: URL, status, timing, and byte size."""
+def _get(url: str, session: requests.Session | None = None) -> requests.Response:
+    client = session or requests
     LOGGER.debug("GET %s", url)
     started = time.monotonic()
-    response = session.get(url, timeout=30)
+    resp = client.get(url, headers=DEFAULT_HEADERS, timeout=30)
     elapsed = time.monotonic() - started
     LOGGER.info(
         "GET %s -> %s (%.2fs, %d bytes)",
-        url,
-        response.status_code,
-        elapsed,
-        len(response.content),
+        url, resp.status_code, elapsed, len(resp.content),
     )
-    response.raise_for_status()
-    return response
+    resp.raise_for_status()
+    return resp
 
 
 # ---------------------------------------------------------------------------
-# URL building
+# Showtimes discovery
 # ---------------------------------------------------------------------------
 
 
-def build_showtimes_url(selected_date: date) -> str:
-    params = [("c", cinema) for cinema in UAE_CINEMAS]
-    params.append(("d", selected_date.strftime("%Y%m%d")))
-    return f"{SESSIONS_URL}?{urlencode(params)}"
+def build_showtimes_url(show_date: date) -> str:
+    params = [("c", c) for c in UAE_CINEMAS] + [("d", show_date.strftime("%Y%m%d"))]
+    return f"{SHOWTIMES_URL}?{urlencode(params)}"
 
 
-# ---------------------------------------------------------------------------
-# HTML parsing
-# ---------------------------------------------------------------------------
-
-
-def movie_details(article: Tag) -> tuple[str, str | None, str]:
-    text = " ".join(
-        [
-            article.get_text(" ", strip=True),
-            " ".join(str(value) for value in article.attrs.values()),
-            " ".join(
-                str(value)
-                for element in article.select("[data-language], [lang]")
-                for value in (
-                    element.get("data-language"),
-                    element.get("lang"),
-                )
-                if value
-            ),
-        ]
-    )
-    match = LANGUAGE_PATTERN.search(text)
-    language = match.group(1).title() if match else None
-
-    title = ""
-    for selector in ("[data-title]", ".movie-title", "h1", "h2"):
-        element = article.select_one(selector)
-        if element:
-            title = (
-                element.get("data-title")
-                or element.get_text(" ", strip=True)
-            ).strip()
-            if title:
-                break
-
-    if not title:
-        poster = article.select_one("img[alt]")
-        if poster:
-            title = poster.get("alt", "").strip()
-    if not title:
-        movie_link = article.select_one('a[href*="/movies/"]')
-        if movie_link and movie_link.get("href"):
-            title = movie_link["href"].rstrip("/").rsplit("/", 1)[-1]
-            title = title.replace("-", " ").title()
-    movie_id_match = re.search(r"(HO\d{5,})", str(article), re.IGNORECASE)
-    if not movie_id_match:
-        return title or "Unknown title", language, ""
-    return title or "Unknown title", language, movie_id_match.group(0).upper()
-
-
-def parse_movie_listings(
-    html: str, selected_movie: str | None = None
-) -> list[dict[str, str]]:
-    LOGGER.info("Parsing showtimes page (%d bytes)", len(html))
-    soup = BeautifulSoup(html, "html.parser")
-    movies: list[dict[str, str]] = []
-    seen: set[str] = set()
+def discover_movies(show_date: date, title_filter: str | None = None) -> list[dict[str, str]]:
+    url = build_showtimes_url(show_date)
+    LOGGER.info("Showtimes page %s", show_date.isoformat())
+    resp = _get(url)
+    soup = BeautifulSoup(resp.text, "html.parser")
 
     articles = soup.select("article.movie-compare")
     LOGGER.info("Found %d movie listing articles", len(articles))
     if not articles:
         raise ValueError("VOX showtimes page did not contain movie listings.")
 
+    movies: list[dict[str, str]] = []
+    seen: set[str] = set()
+    norm_filter = (
+        re.sub(r"[^a-z0-9]+", " ", title_filter.lower()).strip()
+        if title_filter else ""
+    )
+
     for article in articles:
-        title, language, movie_id = movie_details(article)
-        LOGGER.debug(
-            "Article -> title=%r language=%r id=%r", title, language, movie_id
-        )
-        if not language or not movie_id:
+        m = MOVIE_ID_PATTERN.search(str(article))
+        if not m:
             continue
-        normalized_title = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
-        normalized_filter = (
-            re.sub(r"[^a-z0-9]+", " ", selected_movie.lower()).strip()
-            if selected_movie
-            else ""
-        )
-        if normalized_filter and normalized_filter not in normalized_title:
-            continue
+        movie_id = m.group(1).upper()
         if movie_id in seen:
             continue
-        seen.add(movie_id)
-        movies.append(
-            {"title": title, "language": language, "movie_id": movie_id}
-        )
 
-    LOGGER.info(
-        "Matched %d Indian-language movies with VOX IDs", len(movies)
-    )
-    for movie in movies:
-        LOGGER.info(
-            "  - %s [%s] %s",
-            movie["title"],
-            movie["language"],
-            movie["movie_id"],
+        title = ""
+        for sel in ("[data-title]", ".movie-title", "h1", "h2", "img[alt]"):
+            el = article.select_one(sel)
+            if el:
+                title = (
+                    el.get("data-title")
+                    or el.get("alt")
+                    or el.get_text(" ", strip=True)
+                ).strip()
+                if title:
+                    break
+        if not title:
+            link = article.select_one('a[href*="/movies/"]')
+            if link and link.get("href"):
+                slug = link["href"].rstrip("/").rsplit("/", 1)[-1]
+                title = slug.replace("-", " ").title()
+        title = title or "Unknown title"
+
+        text = article.get_text(" ", strip=True) + " " + " ".join(
+            str(v) for v in article.attrs.values()
         )
+        lm = LANGUAGE_PATTERN.search(text)
+        language = lm.group(1).title() if lm else None
+        if not language:
+            LOGGER.debug("Skip %s — no Indian language detected", title)
+            continue
+
+        if norm_filter:
+            norm_title = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+            if norm_filter not in norm_title:
+                continue
+
+        seen.add(movie_id)
+        movies.append({"movie_id": movie_id, "title": title, "language": language})
+
+    LOGGER.info("Discovered %d Indian-language movies", len(movies))
+    for mv in movies:
+        LOGGER.info("  - %s [%s] %s", mv["title"], mv["language"], mv["movie_id"])
     return movies
 
 
@@ -229,261 +213,193 @@ def parse_movie_listings(
 # ---------------------------------------------------------------------------
 
 
-def fetch_showtimes(
-    session: requests.Session, selected_date: date, movie: dict[str, str]
-) -> list[dict[str, str]]:
-    api_url = (
-        f"https://uae-apife.voxcinemas.com/v1/vox2-0/groups/api/"
-        f"Sessions/UAE/{movie['movie_id']}/{selected_date.isoformat()}"
-    )
-    LOGGER.info(
-        "Sessions API %s (%s) | %s",
-        movie["title"],
-        movie["movie_id"],
-        selected_date.isoformat(),
-    )
-    LOGGER.debug("Sessions URL: %s", api_url)
-
-    response = _get(session, api_url)
-    payload = response.json()
+def fetch_sessions(movie_id: str, show_date: date) -> list[dict[str, str]]:
+    url = f"{SESSIONS_API}/{movie_id}/{show_date.isoformat()}"
+    LOGGER.info("Sessions %s | %s", movie_id, show_date.isoformat())
+    resp = _get(url)
+    payload = resp.json()
     cinemas = payload.get("cinemas") if isinstance(payload, dict) else None
     if not isinstance(cinemas, list):
-        raise ValueError(
-            f"VOX session API returned an unexpected response for {movie['title']}."
-        )
+        raise ValueError(f"Unexpected sessions payload for {movie_id}.")
 
-    shows: list[dict[str, str]] = []
+    rows: list[dict[str, str]] = []
     for cinema in cinemas:
         if not isinstance(cinema, dict):
-            raise ValueError(
-                f"VOX returned an invalid cinema record for {movie['title']}."
-            )
-        groups = cinema.get("sessionGroups")
-        if not isinstance(groups, list):
-            raise ValueError(
-                f"VOX returned invalid session groups for {movie['title']}."
-            )
-        for group in groups:
-            if not isinstance(group, dict):
-                raise ValueError(
-                    f"VOX returned an invalid session group for {movie['title']}."
-                )
-            sessions = group.get("sessions")
-            if not isinstance(sessions, list):
-                raise ValueError(
-                    f"VOX returned invalid sessions for {movie['title']}."
-                )
-            for item in sessions:
-                if not isinstance(item, dict):
-                    raise ValueError(
-                        f"VOX returned an invalid session for {movie['title']}."
-                    )
-                session_id = str(item.get("sessionId", "")).strip()
-                session_code = str(group.get("code", "")).strip()
-                cinema_code = str(cinema.get("cinemaCode", "")).strip()
-                if not session_id or not session_code or not cinema_code:
-                    raise ValueError(
-                        f"VOX session is missing identifiers for {movie['title']}."
-                    )
-                shows.append(
-                    {
-                        **movie,
-                        "cinema": str(cinema.get("cinemaName", "Unknown cinema")),
-                        "cinema_code": cinema_code,
-                        "format": str(group.get("experience", "")),
-                        "session_code": session_code,
-                        "session_id": session_id,
-                        "time": str(item.get("showtime", "")),
-                        "booking_id": (
-                            f"{selected_date.isoformat()}:{movie['movie_id']}:"
-                            f"{cinema_code}:{session_id}:{session_code}"
-                        ),
-                    }
-                )
+            continue
+        for group in cinema.get("sessionGroups") or []:
+            for item in group.get("sessions") or []:
+                sid = str(item.get("sessionId", "")).strip()
+                scode = str(group.get("code", "")).strip()
+                ccode = str(cinema.get("cinemaCode", "")).strip()
+                if not (sid and scode and ccode):
+                    continue
+                rows.append({
+                    "movie_id": movie_id,
+                    "cinema_code": ccode,
+                    "cinema_name": cinema.get("cinemaName") or "Unknown cinema",
+                    "experience": group.get("experience") or "",
+                    "session_code": scode,
+                    "session_id": sid,
+                    "showtime": item.get("showtime") or "",
+                })
 
-    LOGGER.info(
-        "  -> %s: %d cinemas, %d sessions",
-        movie["title"],
-        len(cinemas),
-        len(shows),
-    )
-    return shows
+    LOGGER.info("  -> %d sessions across %d cinemas", len(rows), len(cinemas))
+    return rows
 
 
 # ---------------------------------------------------------------------------
-# Seat map
+# Seat-map parsing (new DOM)
 # ---------------------------------------------------------------------------
 
 
-def parse_seat_map(html: str) -> tuple[int, int, Decimal | None]:
+def parse_seat_map(html: str) -> tuple[int, int, int, Decimal]:
+    """Return (total, available, sold, price)."""
     soup = BeautifulSoup(html, "html.parser")
-    seats = soup.select("td.seat")
-    capacity = len(seats)
-    unavailable = len(soup.select("td.seat.sold"))
 
-    if not capacity:
-        seat_grid = soup.select_one('[class*="custom-scrollbar"][class*="grid"]')
-        if seat_grid:
-            paths = seat_grid.select('div[style*="grid-column"] svg path[fill]')
-            fills = [path.get("fill", "").strip().lower() for path in paths]
-            capacity = len(fills)
-            unavailable = sum(fill == "#4d4d5c" for fill in fills)
-
-    price = None
-    price_elements = soup.select("ul.key li[data-price]")
-    if price_elements:
-        raw_price = price_elements[0].get("data-price", "")
-        match = PRICE_PATTERN.search(raw_price)
-        if match:
-            try:
-                price = Decimal(match.group(1))
-            except InvalidOperation:
-                price = None
-    if price is None:
-        regular = soup.select_one('[title="Regular"]')
-        if regular:
-            for ancestor in regular.parents:
-                if not isinstance(ancestor, Tag):
-                    continue
-                price_element = ancestor.select_one('[class*="font-bold"]')
-                if not price_element:
-                    continue
-                match = PRICE_PATTERN.search(
-                    price_element.get_text(" ", strip=True)
-                )
-                if match:
+    # ---- price ----
+    price = DEFAULT_PRICE
+    box = soup.select_one(CATEGORIES_BOX)
+    if box:
+        for item in box.select(".w-auto.min-w-0"):
+            if not item.select_one('[title="Regular"]'):
+                continue
+            span = (
+                item.select_one('[class*="font-poppins"][class*="font-bold"]')
+                or item.select_one('[class*="font-bold"]')
+            )
+            if span:
+                m = PRICE_NUM_PATTERN.search(span.get_text(" ", strip=True))
+                if m:
                     try:
-                        price = Decimal(match.group(1))
+                        price = Decimal(m.group(0))
                     except InvalidOperation:
-                        price = None
-                    break
+                        pass
+            break
 
-    return capacity, unavailable, price
+    # ---- seats ----
+    total = 0
+    available = 0
+    grid = soup.select_one(SEAT_GRID)
+    if grid:
+        for div in grid.select('div[style*="grid-column"]'):
+            svg = div.find("svg")
+            if not svg:
+                continue
+            path = svg.find("path")
+            if not path:
+                continue
+            total += 1
+            fill = (path.get("fill") or "").strip().lower()
+            if fill != SOLD_FILL:
+                available += 1
+
+    sold = max(total - available, 0)
+    return total, available, sold, price
 
 
-def fetch_seat_map(
-    session: requests.Session, show: dict[str, str], selected_date: date
-) -> tuple[int, int, Decimal | None]:
-    params = {
-        "movieId": show["movie_id"],
-        "cinemaId": show["cinema_code"],
+def fetch_seat_map(sess: dict[str, str], show_date: date) -> dict[str, object]:
+    qs = urlencode({
+        "movieId": sess["movie_id"],
+        "cinemaId": sess["cinema_code"],
         "seatsNumber": "",
-        "sessionDate": selected_date.isoformat(),
-        "sessionId": show["session_id"],
-        "sessionCode": show["session_code"],
+        "sessionDate": show_date.isoformat(),
+        "sessionId": sess["session_id"],
+        "sessionCode": sess["session_code"],
         "step": "seats",
+    })
+    url = f"{BASE_URL}/booking?{qs}"
+    LOGGER.debug("Seat-map GET %s", url)
+    resp = _get(url)
+    total, available, sold, price = parse_seat_map(resp.text)
+    LOGGER.debug(
+        "  parsed %s | %s | %s -> total=%d avail=%d sold=%d price=%s",
+        sess["cinema_name"], sess["showtime"], sess["session_id"],
+        total, available, sold, price,
+    )
+    return {
+        **sess,
+        "url": url,
+        "total": total,
+        "available": available,
+        "sold": sold,
+        "price": price,
     }
-    url = f"{BASE_URL}/booking?{urlencode(params)}"
-    LOGGER.info(
-        "Seat map %s | %s | %s",
-        show["cinema"],
-        show["title"],
-        show["time"],
-    )
-    LOGGER.debug("Seat map URL: %s", url)
-
-    response = _get(session, url)
-    capacity, unavailable, price = parse_seat_map(response.text)
-
-    LOGGER.info(
-        "  -> capacity=%d unavailable=%d price=%s",
-        capacity,
-        unavailable,
-        f"AED {price}" if price is not None else "n/a",
-    )
-
-    if capacity <= 0:
-        raise ValueError("No seat data was found on the booking page.")
-    if unavailable > capacity:
-        raise ValueError("Seat map reports more unavailable seats than capacity.")
-    return capacity, unavailable, price
 
 
 # ---------------------------------------------------------------------------
-# Storage
+# SQLite storage
 # ---------------------------------------------------------------------------
 
 
-def store_snapshot(
-    connection: sqlite3.Connection,
-    show: dict[str, str],
-    selected_date: date,
-    capacity: int,
-    unavailable: int,
-    price: Decimal | None,
-    run_id: str,
-    captured_at: str,
-) -> int | None:
-    previous = connection.execute(
-        """
-        SELECT unavailable
-        FROM snapshots
-        WHERE booking_id = ?
-        ORDER BY id DESC
-        LIMIT 1
-        """,
-        (show["booking_id"],),
-    ).fetchone()
-    prior_unavailable = previous[0] if previous else None
-
-    gross = unavailable * price if price is not None else None
-    connection.execute(
-        """
-        INSERT INTO snapshots (
-            run_id, captured_at, show_date, title, language, cinema,
-            showtime, booking_id, capacity, unavailable, price_aed,
-            estimated_gross_aed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            run_id,
-            captured_at,
-            selected_date.isoformat(),
-            show["title"],
-            show["language"],
-            show["cinema"],
-            show["time"],
-            show["booking_id"],
-            capacity,
-            unavailable,
-            str(price) if price is not None else None,
-            str(gross) if gross is not None else None,
-        ),
-    )
-    return (
-        unavailable - prior_unavailable
-        if prior_unavailable is not None
-        else None
-    )
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    show_date TEXT NOT NULL,
+    title TEXT NOT NULL,
+    language TEXT NOT NULL,
+    cinema TEXT NOT NULL,
+    experience TEXT,
+    showtime TEXT NOT NULL,
+    booking_id TEXT NOT NULL,
+    total_seats INTEGER NOT NULL,
+    available_seats INTEGER NOT NULL,
+    sold_seats INTEGER NOT NULL,
+    price_aed TEXT,
+    estimated_gross_aed TEXT
+);
+CREATE INDEX IF NOT EXISTS snapshots_booking_idx
+    ON snapshots (booking_id, id);
+"""
 
 
 def initialize_database(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(path)
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS snapshots (
-            id INTEGER PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            captured_at TEXT NOT NULL,
-            show_date TEXT NOT NULL,
-            title TEXT NOT NULL,
-            language TEXT NOT NULL,
-            cinema TEXT NOT NULL,
-            showtime TEXT NOT NULL,
-            booking_id TEXT NOT NULL,
-            capacity INTEGER NOT NULL,
-            unavailable INTEGER NOT NULL,
-            price_aed TEXT,
-            estimated_gross_aed TEXT
-        )
-        """
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def store_snapshot(
+    conn: sqlite3.Connection,
+    run_id: str,
+    captured_at: str,
+    show_date: date,
+    r: dict[str, object],
+) -> int | None:
+    booking_id = (
+        f"{show_date}:{r['movie_id']}:{r['cinema_code']}:"
+        f"{r['session_id']}:{r['session_code']}"
     )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS snapshots_booking_idx "
-        "ON snapshots (booking_id, id)"
+    prev = conn.execute(
+        "SELECT sold_seats FROM snapshots WHERE booking_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (booking_id,),
+    ).fetchone()
+    prior = prev[0] if prev else None
+
+    price = r["price"]  # Decimal
+    sold = int(r["sold"])
+    gross = price * sold
+
+    conn.execute(
+        """
+        INSERT INTO snapshots (
+            run_id, captured_at, show_date, title, language, cinema,
+            experience, showtime, booking_id, total_seats, available_seats,
+            sold_seats, price_aed, estimated_gross_aed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            run_id, captured_at, show_date.isoformat(),
+            r["title"], r["language"], r["cinema_name"],
+            r["experience"], r["showtime"], booking_id,
+            int(r["total"]), int(r["available"]), sold,
+            str(price), str(gross),
+        ),
     )
-    connection.commit()
-    return connection
+    return None if prior is None else sold - prior
 
 
 # ---------------------------------------------------------------------------
@@ -492,204 +408,203 @@ def initialize_database(path: Path) -> sqlite3.Connection:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    p = argparse.ArgumentParser(
         description=(
-            "Estimate VOX UAE Indian-movie attendance from public seat maps. "
-            "Unavailable seats are a proxy, not confirmed ticket sales."
+            "Track VOX UAE Indian-language showtimes and estimate sold seats "
+            "from public seat maps. Sold seats are a proxy, not confirmed sales."
         )
     )
-    parser.add_argument(
-        "--date",
-        type=date.fromisoformat,
-        default=datetime.now(ZoneInfo("Asia/Dubai")).date(),
-        help="Show date in YYYY-MM-DD format (default: today in UAE)",
+    p.add_argument(
+        "--date", type=date.fromisoformat, default=None,
+        help="Show date YYYY-MM-DD (default: today in Asia/Dubai)",
     )
-    parser.add_argument(
-        "--movie",
-        help="Optional movie title filter; omit to scan all Indian-language movies",
+    p.add_argument(
+        "--movie-id", default=None,
+        help=(
+            "VOX movie ID (e.g. HO00015542) or any string containing one. "
+            "Skips discovery and processes only this movie."
+        ),
     )
-    parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path("vox_tracker.sqlite3"),
-        help="SQLite file used to keep snapshots (default: ./vox_tracker.sqlite3)",
+    p.add_argument(
+        "--movie", default=None,
+        help="Title substring filter (used only when --movie-id is not set).",
     )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="count",
-        default=0,
-        help="Increase log verbosity (-v info, -vv debug)",
+    p.add_argument(
+        "--db", type=Path, default=Path("vox_tracker.sqlite3"),
+        help="SQLite file (default ./vox_tracker.sqlite3)",
     )
-    return parser.parse_args()
+    p.add_argument(
+        "--concurrency", type=int, default=5,
+        help="Parallel seat-map fetches per batch (default 5)",
+    )
+    p.add_argument(
+        "--delay", type=float, default=0.8,
+        help="Seconds between batches (default 0.8)",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="Discover movies + sessions and print them, skip seat maps.",
+    )
+    p.add_argument(
+        "-v", "--verbose", action="count", default=0,
+        help="Verbosity: -v INFO, -vv DEBUG",
+    )
+    return p.parse_args()
+
+
+def _extract_movie_id(raw: str) -> str:
+    m = MOVIE_ID_PATTERN.search(raw)
+    return m.group(1).upper() if m else raw.strip().upper()
 
 
 def main() -> int:
     args = parse_args()
     setup_logging(args.verbose)
 
+    show_date = args.date or datetime.now(ZoneInfo("Asia/Dubai")).date()
     LOGGER.info(
-        "VOX UAE tracker starting | date=%s | movie_filter=%s | db=%s",
-        args.date.isoformat(),
-        args.movie or "(any)",
-        args.db,
+        "VOX UAE v2 | date=%s | movie_id=%s | filter=%s | db=%s",
+        show_date.isoformat(), args.movie_id or "(discover)",
+        args.movie or "(any)", args.db,
     )
 
-    session = requests.Session()
-    session.headers.update(
-        {
-            "Accept": "text/html,application/xhtml+xml",
-            "User-Agent": "VOX-UAE-seat-tracker/1.0",
-        }
-    )
+    # ---- 1. Determine movies ----
+    try:
+        if args.movie_id:
+            movie_id = _extract_movie_id(args.movie_id)
+            movies = [{"movie_id": movie_id, "title": "(explicit)", "language": "?"}]
+            LOGGER.info("Explicit movie_id: %s", movie_id)
+        else:
+            movies = discover_movies(show_date, args.movie)
+    except (requests.RequestException, ValueError) as exc:
+        print(f"Discovery failed: {exc}", file=sys.stderr)
+        return 1
 
-    url = build_showtimes_url(args.date)
-    LOGGER.info("Showtimes URL: %s", url)
-    response = _get(session, url)
-
-    movies = parse_movie_listings(response.text, args.movie)
     if not movies:
-        print(
-            "No Indian-language movie listings with VOX movie IDs were found "
-            f"for {args.date.isoformat()}.",
-            file=sys.stderr,
-        )
+        print(f"No Indian-language movies with VOX IDs for {show_date}.", file=sys.stderr)
         return 1
 
-    shows = []
+    # ---- 2. Fetch sessions ----
+    all_sessions: list[dict[str, str]] = []
     session_errors = 0
-    for index, movie in enumerate(movies, start=1):
-        LOGGER.info(
-            "=== Movie %d/%d: %s (%s) ===",
-            index,
-            len(movies),
-            movie["title"],
-            movie["language"],
-        )
+    for mv in movies:
         try:
-            shows.extend(fetch_showtimes(session, args.date, movie))
-        except (requests.RequestException, ValueError) as error:
+            rows = fetch_sessions(mv["movie_id"], show_date)
+        except (requests.RequestException, ValueError) as exc:
             session_errors += 1
-            LOGGER.error(
-                "Could not load sessions for %s: %s", movie["title"], error
-            )
-            print(
-                f"[ERROR] Could not load sessions for {movie['title']}: {error}",
-                file=sys.stderr,
-            )
-        time.sleep(0.5)
+            print(f"[ERROR] sessions {mv['movie_id']}: {exc}", file=sys.stderr)
+            time.sleep(0.4)
+            continue
+        for r in rows:
+            r["title"] = mv["title"]
+            r["language"] = mv["language"]
+        all_sessions.extend(rows)
+        time.sleep(0.4)
 
-    if not shows:
-        print(
-            "No Indian-language showtimes were found through the VOX session "
-            "API for "
-            f"{args.date.isoformat()}.",
-            file=sys.stderr,
-        )
+    if not all_sessions:
+        print("No sessions found.", file=sys.stderr)
         return 1
 
-    LOGGER.info("Total shows to inspect: %d", len(shows))
+    print(
+        f"VOX UAE | {show_date.isoformat()} | "
+        f"{len(movies)} movie(s) | {len(all_sessions)} session(s)"
+    )
 
-    connection = initialize_database(args.db)
+    if args.dry_run:
+        for s in all_sessions:
+            print(
+                f"  {s['cinema_name']:<28} | {s['title']:<28} | "
+                f"{s['experience']:<12} | {s['showtime']:<10} | {s['session_id']}"
+            )
+        return 0
+
+    # ---- 3. Seat maps (concurrent, batched) ----
+    conn = initialize_database(args.db)
     run_id = str(uuid.uuid4())
     captured_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    results: list[tuple[dict[str, str], int, int, Decimal | None]] = []
-    errors = 0
+    results: list[dict[str, object]] = []
+    errors: list[dict[str, object]] = []
 
-    print(
-        f"VOX UAE | {args.date.isoformat()} | "
-        f"{len(shows)} Indian-language shows"
-    )
-    for index, show in enumerate(shows, start=1):
-        try:
-            capacity, unavailable, price = fetch_seat_map(
-                session, show, args.date
-            )
-        except (requests.RequestException, ValueError) as error:
-            errors += 1
-            LOGGER.error(
-                "%s | %s | %s | %s",
-                show["cinema"],
-                show["title"],
-                show["time"],
-                error,
-            )
-            print(
-                f"[ERROR] {show['cinema']} | {show['title']} | "
-                f"{show['time']} | {error}",
-                file=sys.stderr,
-            )
-            continue
+    batch_size = max(1, args.concurrency)
+    batches = [
+        all_sessions[i : i + batch_size]
+        for i in range(0, len(all_sessions), batch_size)
+    ]
 
-        delta = store_snapshot(
-            connection,
-            show,
-            args.date,
-            capacity,
-            unavailable,
-            price,
-            run_id,
-            captured_at,
-        )
-        connection.commit()
-        results.append((show, capacity, unavailable, price))
-        delta_text = "first snapshot" if delta is None else f"change {delta:+d}"
-        gross_text = (
-            f"AED {unavailable * price:.2f}"
-            if price is not None
-            else "price unavailable"
-        )
-        print(
-            f"[{index:03}/{len(shows):03}] {show['cinema']} | "
-            f"{show['title']} ({show['language']}) | {show['time']} | "
-            f"unavailable {unavailable}/{capacity} ({delta_text}) | "
-            f"estimated gross {gross_text}"
-        )
-        time.sleep(0.5)
+    for bi, batch in enumerate(batches, start=1):
+        LOGGER.info("Batch %d/%d — %d sessions", bi, len(batches), len(batch))
+        print(f"Processing batch {bi}/{len(batches)} ({len(batch)} sessions) ...")
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            futures = [pool.submit(fetch_seat_map, s, show_date) for s in batch]
+            for sess, fut in zip(batch, futures):
+                try:
+                    r = fut.result()
+                except (requests.RequestException, ValueError) as exc:
+                    errors.append({**sess, "error": str(exc)})
+                    print(
+                        f"[ERROR] {sess['cinema_name']} | {sess['title']} | "
+                        f"{sess['showtime']} | {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
 
-    connection.close()
-    if not results:
-        print("No seat maps could be read; see errors above.", file=sys.stderr)
+                delta = store_snapshot(conn, run_id, captured_at, show_date, r)
+                conn.commit()
+                results.append(r)
+
+                if r["total"] == 0:
+                    print(
+                        f"  {r['cinema_name']:<28} | {r['experience']:<12} | "
+                        f"{r['showtime']:<10} | no seat grid (sold-out or "
+                        f"not yet released)"
+                    )
+                    continue
+                delta_txt = "first" if delta is None else f"{delta:+d}"
+                gross = r["price"] * r["sold"]
+                print(
+                    f"  {r['cinema_name']:<28} | {r['experience']:<12} | "
+                    f"{r['showtime']:<10} | sold {r['sold']:>4}/{r['total']:<4} "
+                    f"({delta_txt:>5}) | AED {r['price']} x {r['sold']:>3} = "
+                    f"AED {gross:.2f}"
+                )
+        if bi < len(batches) and args.delay > 0:
+            time.sleep(args.delay)
+
+    conn.close()
+
+    # ---- 4. Summary ----
+    valid = [r for r in results if r["total"] > 0]
+    if not valid:
+        print("No valid seat data found; see errors above.", file=sys.stderr)
         return 1
 
-    total_capacity = sum(capacity for _, capacity, _, _ in results)
-    total_unavailable = sum(unavailable for _, _, unavailable, _ in results)
-    total_gross = sum(
-        (
-            unavailable * price
-            for _, _, unavailable, price in results
-            if price is not None
-        ),
-        Decimal("0"),
-    )
-    priced_shows = sum(price is not None for _, _, _, price in results)
-
-    print("\nSUMMARY (estimates)")
-    print(f"Movies          : {len({show['title'] for show, *_ in results})}")
-    print(f"Shows           : {len(results)}")
-    print(f"Seats           : {total_capacity}")
-    print(f"Unavailable seats: {total_unavailable}")
-    print(
-        f"Priced-show gross: AED {total_gross:.2f} "
-        f"({priced_shows}/{len(results)} priced shows)"
-    )
+    print()
+    print("SUMMARY (estimates)")
+    print(f"Movies          : {len({r['movie_id'] for r in valid})}")
+    print(f"Shows           : {len(valid)}")
+    print(f"Venues          : {len({r['cinema_name'] for r in valid})}")
+    print(f"Total seats     : {sum(int(r['total']) for r in valid)}")
+    print(f"Available seats : {sum(int(r['available']) for r in valid)}")
+    print(f"Sold (proxy)    : {sum(int(r['sold']) for r in valid)}")
+    gross_total = sum((r["price"] * int(r["sold"]) for r in valid), Decimal("0"))
+    print(f"Gross estimate  : AED {gross_total:.2f}")
     print(f"Session errors  : {session_errors}")
-    print(f"Seat-map errors : {errors}")
-    print(f"Snapshots saved : {args.db}")
-
-    LOGGER.info(
-        "Run complete | shows=%d errors=%d session_errors=%d db=%s",
-        len(results),
-        errors,
-        session_errors,
-        args.db,
-    )
+    print(f"Seat-map errors : {len(errors)}")
+    print(f"DB              : {args.db}")
+    if errors:
+        print("\nErrors:", file=sys.stderr)
+        for e in errors:
+            print(
+                f"  {e['cinema_name']} | {e['showtime']} | "
+                f"{e['session_id']} | {e['error']}",
+                file=sys.stderr,
+            )
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (requests.RequestException, ValueError) as error:
-        print(f"VOX request failed: {error}", file=sys.stderr)
-        raise SystemExit(1) from error
+    except (requests.RequestException, ValueError) as exc:
+        print(f"VOX request failed: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
